@@ -7,6 +7,9 @@ export class TcpSocketWeb extends WebPlugin implements TcpSocketPlugin {
   private unsupported(): never {
     throw this.unimplemented('TCP sockets are not supported in web browsers.');
   }
+  async probeCertificate(): Promise<never> {
+    return this.unsupported();
+  }
   async connect(): Promise<never> {
     return this.unsupported();
   }

@@ -1,4 +1,4 @@
-name: Publish Package to npmjs
+name: Publish Package to GitHub Packages
 on:
   release:
     types: [published]
@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
+      packages: write
     env:
       RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
@@ -25,9 +25,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.x'
-          registry-url: 'https://registry.npmjs.org'
-      - name: Install npm with trusted publishing support
-        run: npm install --global npm@11.16.0
+          registry-url: 'https://npm.pkg.github.com'
+          scope: '@adi-labs-vr'
       - name: Validate release version
         run: |
           node -e 'const v = require("./package.json").version; if (process.env.RELEASE_TAG !== "v" + v) throw new Error("Release tag must match package version");'
@@ -36,5 +35,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       - run: npm ci
       - run: npm test
-      - name: Publish with npm trusted publishing
-        run: npm publish --provenance --access public
+      - name: Publish to GitHub Packages
+        run: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

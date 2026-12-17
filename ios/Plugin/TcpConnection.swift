@@ -1,11 +1,21 @@
 import Foundation
 import Network
+import Security
+import CryptoKit
 
 /// One queue owns connection state and FIFO reads/writes. A timed-out receive
 /// stays in flight and buffers its eventual bytes for the next read.
 final class TcpConnection {
     private let queue = DispatchQueue(label: "TcpSocket.connection")
     private let connection: NWConnection
+    private let tlsEnabled: Bool
+    // Both the TLS verifier and connection state handler run on queue.
+    private final class TLSVerification {
+        var error: SocketError?
+        var invoked = false
+        var lastWaitingError: NWError?
+    }
+    private let tlsVerification = TLSVerification()
     private var buffer = Data()
     private var receiving = false
     private var readEnded = false
@@ -20,20 +30,84 @@ final class TcpConnection {
     private var connectTimer: DispatchWorkItem?
 
     enum SocketError: LocalizedError, Equatable {
-        case closed, timeout, eof
+        case closed, timeout, eof, tlsCertificate(String)
         var errorDescription: String? {
             switch self {
             case .closed: return "Connection closed locally"
             case .timeout: return "Operation timed out"
             case .eof: return "Peer closed its sending side"
+            case .tlsCertificate(let message): return message
             }
         }
     }
 
-    init(host: String, port: UInt16) {
-        connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
+    init(host: String, port: UInt16, tls: Bool = false, certificateSha256: String? = nil) {
+        tlsEnabled = tls
+        let parameters: NWParameters
+        if tls {
+            let options = NWProtocolTLS.Options()
+            if certificateSha256 != nil {
+                // Require a fresh certificate on the pinned connection, even after a probe.
+                sec_protocol_options_set_tls_resumption_enabled(options.securityProtocolOptions, false)
+            }
+            sec_protocol_options_set_verify_block(options.securityProtocolOptions, { [tlsVerification] _, trust, complete in
+                tlsVerification.invoked = true
+                func reject(_ message: String) {
+                    tlsVerification.error = .tlsCertificate(message)
+                    complete(false)
+                }
+                let serverTrust = sec_trust_copy_ref(trust).takeRetainedValue()
+                let policy = SecPolicyCreateSSL(true, certificateSha256 == nil ? host as CFString : nil)
+                guard SecTrustSetPolicies(serverTrust, policy) == errSecSuccess else {
+                    reject("Unable to apply TLS trust policy")
+                    return
+                }
+                if let pin = certificateSha256 {
+                    guard let leaf = SecTrustGetCertificateAtIndex(serverTrust, 0) else {
+                        reject("TLS server did not present a leaf certificate")
+                        return
+                    }
+                    let digest = SHA256.hash(data: SecCertificateCopyData(leaf) as Data)
+                    let fingerprint = digest.map { String(format: "%02x", $0) }.joined()
+                    guard fingerprint == pin else {
+                        reject("TLS certificate SHA-256 pin mismatch")
+                        return
+                    }
+                    if #available(iOS 18.0, macOS 15.0, *) {
+                        let now = Date()
+                        guard let start = SecCertificateCopyNotValidBeforeDate(leaf) as Date?,
+                              let end = SecCertificateCopyNotValidAfterDate(leaf) as Date?,
+                              start <= now, now <= end else {
+                            reject("Pinned TLS certificate is outside its validity interval")
+                            return
+                        }
+                        // In pin mode the enrolled leaf is the identity, even with no IP SAN.
+                        complete(true)
+                        return
+                    }
+                    guard SecTrustSetAnchorCertificates(serverTrust, [leaf] as CFArray) == errSecSuccess,
+                          SecTrustSetAnchorCertificatesOnly(serverTrust, true) == errSecSuccess else {
+                        reject("Unable to apply pinned TLS trust policy")
+                        return
+                    }
+                }
+                var error: CFError?
+                if SecTrustEvaluateWithError(serverTrust, &error) {
+                    complete(true)
+                } else {
+                    reject(error.map { CFErrorCopyDescription($0) as String } ?? "TLS certificate verification failed")
+                }
+            }, queue)
+            parameters = NWParameters(tls: options, tcp: NWProtocolTCP.Options())
+        } else {
+            parameters = .tcp
+        }
+        connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: parameters)
     }
-    init(connection: NWConnection) { self.connection = connection }
+    init(connection: NWConnection) {
+        self.connection = connection
+        tlsEnabled = false
+    }
 
     func connect(timeout: Int = 10, completion: @escaping (Error?) -> Void) {
         queue.async {
@@ -48,17 +122,33 @@ final class TcpConnection {
                     let callback = self.connecting
                     self.connecting = nil
                     callback?(nil)
-                case .failed(let error): self.finish(error)
+                case .failed(let error): self.finish(self.tlsVerification.error as Error? ?? error)
                 case .waiting(let error):
+                    self.tlsVerification.lastWaitingError = error
                     // A refused port is a definitive failure, not an elapsed timeout.
                     // Other waiting states may recover after network permission/connectivity.
-                    if case .posix(.ECONNREFUSED) = error { self.finish(error) }
+                    if let verificationError = self.tlsVerification.error { self.finish(verificationError) }
+                    else if case .posix(.ECONNREFUSED) = error { self.finish(error) }
+                    else if case .tls(let status) = error {
+                        self.finish(SocketError.tlsCertificate("TLS handshake failed (OSStatus \(status))"))
+                    }
                 case .cancelled: self.finish(SocketError.closed)
                 default: break
                 }
             }
             if timeout > 0 {
-                let timer = DispatchWorkItem { [weak self] in self?.finish(SocketError.timeout) }
+                let timer = DispatchWorkItem { [weak self] in
+                    guard let self = self else { return }
+                    if let error = self.tlsVerification.error {
+                        self.finish(error)
+                    } else if self.tlsEnabled {
+                        let stage = self.tlsVerification.invoked ? "after certificate validation" : "before certificate validation"
+                        let detail = self.tlsVerification.lastWaitingError.map { " (last Network.framework error: \($0))" } ?? ""
+                        self.finish(SocketError.tlsCertificate("TLS handshake stalled \(stage)\(detail)"))
+                    } else {
+                        self.finish(SocketError.timeout)
+                    }
+                }
                 self.connectTimer = timer
                 self.queue.asyncAfter(deadline: .now() + .seconds(timeout), execute: timer)
             }

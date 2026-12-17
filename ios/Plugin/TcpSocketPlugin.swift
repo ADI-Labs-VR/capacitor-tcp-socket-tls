@@ -1,6 +1,8 @@
 import Foundation
 import Capacitor
 import Network
+import Security
+import CryptoKit
 
 @objc(TcpSocketPlugin)
 public class TcpSocketPlugin: CAPPlugin, CAPBridgedPlugin {
@@ -13,6 +15,7 @@ public class TcpSocketPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "connect", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "send", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "read", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "probeCertificate", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "disconnect", returnType: CAPPluginReturnPromise)
     ]
     private let queue = DispatchQueue(label: "TcpSocket.clients")
@@ -27,11 +30,16 @@ public class TcpSocketPlugin: CAPPlugin, CAPBridgedPlugin {
     private var nextServer = 0
 
     private static func reject(_ call: CAPPluginCall, _ error: Error, fallback: String = "IO_ERROR") {
+        if let networkError = error as? NWError, case .posix(.ECONNREFUSED) = networkError {
+            call.reject("TCP connection refused", "CONNECTION_REFUSED")
+            return
+        }
         let code: String
         switch error as? TcpConnection.SocketError {
         case .closed: code = "CLOSED"
         case .eof: code = "EOF"
         case .timeout: code = "TIMEOUT"
+        case .tlsCertificate: code = "CONNECT_FAILED"
         default: code = fallback
         }
         call.reject(error.localizedDescription, code)
@@ -148,6 +156,60 @@ public class TcpSocketPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    @objc public func probeCertificate(_ call: CAPPluginCall) {
+        guard let host = call.getString("ipAddress"), !host.isEmpty,
+              let value = call.getInt("port"), let number = UInt16(exactly: value),
+              number > 0, let port = NWEndpoint.Port(rawValue: number) else {
+            call.reject("Invalid address or port", "INVALID_ARGUMENT")
+            return
+        }
+
+        queue.async {
+            let tls = NWProtocolTLS.Options()
+            sec_protocol_options_set_tls_resumption_enabled(tls.securityProtocolOptions, false)
+            var fingerprint: String?
+            var finished = false
+            var lastWaitingError: NWError?
+            sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
+                let serverTrust = sec_trust_copy_ref(trust).takeRetainedValue()
+                if let leaf = SecTrustGetCertificateAtIndex(serverTrust, 0) {
+                    fingerprint = SHA256.hash(data: SecCertificateCopyData(leaf) as Data)
+                        .map { String(format: "%02x", $0) }.joined()
+                }
+                // Read the presented certificate, then terminate before opening a data session.
+                complete(false)
+            }, self.queue)
+            let connection = NWConnection(
+                host: NWEndpoint.Host(host), port: port,
+                using: NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+            )
+            func finish(_ message: String, code: String = "CONNECT_FAILED") {
+                guard !finished else { return }
+                finished = true
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+                if let fingerprint { call.resolve(["certificateSha256": fingerprint]) }
+                else { call.reject(message, code) }
+            }
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .failed(let error), .waiting(let error):
+                    if fingerprint != nil { finish(error.localizedDescription) }
+                    else if case .posix(.ECONNREFUSED) = error {
+                        finish("TCP connection refused", code: "CONNECTION_REFUSED")
+                    } else if case .failed = state { finish(error.localizedDescription) }
+                    else { lastWaitingError = error }
+                default: break
+                }
+            }
+            self.queue.asyncAfter(deadline: .now() + 5) {
+                let detail = lastWaitingError.map { " (last network error: \($0))" } ?? ""
+                finish("Certificate probe timed out" + detail, code: "TIMEOUT")
+            }
+            connection.start(queue: self.queue)
+        }
+    }
+
     @objc func connect(_ call: CAPPluginCall) {
         guard let host = call.getString("ipAddress"), !host.isEmpty else {
             call.reject("IP address is required", "INVALID_ARGUMENT"); return
@@ -155,9 +217,26 @@ public class TcpSocketPlugin: CAPPlugin, CAPBridgedPlugin {
         let port = call.getInt("port", 9100)
         guard (1...65535).contains(port) else { call.reject("Invalid port", "INVALID_ARGUMENT"); return }
         guard let timeout = Self.validTimeout(call) else { return }
+        let tls = call.getObject("tls")
+        if call.options["tls"] != nil && tls == nil {
+            call.reject("Invalid TLS options", "INVALID_ARGUMENT")
+            return
+        }
+        let pin: String?
+        if let value = tls?["certificateSha256"] {
+            guard let fingerprint = value as? String,
+                  fingerprint.range(of: "^(?:[0-9a-f]{64}|(?:[0-9a-f]{2}:){31}[0-9a-f]{2})$",
+                                    options: [.regularExpression, .caseInsensitive]) != nil else {
+                call.reject("Invalid certificate fingerprint", "INVALID_ARGUMENT")
+                return
+            }
+            pin = fingerprint.replacingOccurrences(of: ":", with: "").lowercased()
+        } else {
+            pin = nil
+        }
         queue.async {
             let token = UUID()
-            let connection = TcpConnection(host: host, port: UInt16(port))
+            let connection = TcpConnection(host: host, port: UInt16(port), tls: tls != nil, certificateSha256: pin)
             self.connecting[token] = connection
             connection.connect(timeout: timeout) { [weak self] error in
                 guard let self = self else { connection.close(); call.reject("Plugin destroyed", "CLOSED"); return }

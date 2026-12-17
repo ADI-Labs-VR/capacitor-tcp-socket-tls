@@ -1,5 +1,5 @@
 {
-  "name": "capacitor-tcp-socket",
+  "name": "@adi-labs-vr/capacitor-tcp-socket-tls",
   "version": "8.0.0",
   "description": "A TCP Socket Plugin for capacitor",
   "main": "dist/plugin.cjs.js",
@@ -21,10 +21,13 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/gee1k/capacitor-tcp-socket.git"
+    "url": "git+https://github.com/ADI-Labs-VR/capacitor-tcp-socket-tls.git"
   },
   "bugs": {
-    "url": "https://github.com/gee1k/capacitor-tcp-socket/issues"
+    "url": "https://github.com/ADI-Labs-VR/capacitor-tcp-socket-tls/issues"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
   },
   "keywords": [
     "capacitor",

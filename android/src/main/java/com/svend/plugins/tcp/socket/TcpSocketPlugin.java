@@ -1,6 +1,8 @@
 package com.svend.plugins.tcp.socket;
 
 import android.util.Base64;
+import android.system.ErrnoException;
+import android.system.OsConstants;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -11,6 +13,18 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
+import java.util.Locale;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -129,13 +143,17 @@ public class TcpSocketPlugin extends Plugin {
 
     private final class PendingConnect {
 
-        final Socket socket = new Socket();
+        Socket socket = new Socket();
         final PluginCall call;
+        final boolean secure;
+        final String pin;
         boolean finished;
         ScheduledFuture<?> timer;
 
-        PendingConnect(PluginCall call) {
+        PendingConnect(PluginCall call, boolean secure, String pin) {
             this.call = call;
+            this.secure = secure;
+            this.pin = pin;
         }
 
         synchronized void fail(String message, String code) {
@@ -164,6 +182,105 @@ public class TcpSocketPlugin extends Plugin {
                 fail(error.getMessage(), "CLOSED");
             }
         }
+
+        void connect(String host, int port, int timeoutMillis) throws IOException, GeneralSecurityException {
+            socket.connect(new InetSocketAddress(host, port), timeoutMillis);
+            if (!secure) return;
+            SSLSocketFactory factory = pin == null
+                ? (SSLSocketFactory) SSLSocketFactory.getDefault()
+                : pinnedFactory(pin);
+            SSLSocket tls = (SSLSocket) factory.createSocket(socket, host, port, true);
+            synchronized (this) {
+                if (finished) {
+                    close(tls);
+                    return;
+                }
+                socket = tls;
+            }
+            if (pin == null) {
+                SSLParameters parameters = tls.getSSLParameters();
+                parameters.setEndpointIdentificationAlgorithm("HTTPS");
+                tls.setSSLParameters(parameters);
+            }
+            tls.setSoTimeout(timeoutMillis);
+            tls.startHandshake();
+            tls.setSoTimeout(0);
+        }
+    }
+
+    private static SSLSocketFactory pinnedFactory(String pin) throws GeneralSecurityException {
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(null, new TrustManager[] { new X509TrustManager() {
+            public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+
+            public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                throw new CertificateException("Client certificates are not supported");
+            }
+
+            public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                if (chain == null || chain.length == 0) throw new CertificateException("Missing server certificate");
+                X509Certificate leaf = chain[0];
+                leaf.checkValidity();
+                try {
+                    String actual = hex(MessageDigest.getInstance("SHA-256").digest(leaf.getEncoded()));
+                    if (!actual.equals(pin)) throw new CertificateException("TLS certificate SHA-256 pin mismatch");
+                } catch (java.security.NoSuchAlgorithmException error) {
+                    throw new CertificateException(error);
+                }
+            }
+        } }, null);
+        return context.getSocketFactory();
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder out = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) out.append(String.format(Locale.ROOT, "%02x", b & 255));
+        return out.toString();
+    }
+
+    @PluginMethod
+    public void probeCertificate(PluginCall call) {
+        String host = call.getString("ipAddress", "");
+        int port = call.getInt("port", 0);
+        if (host.isEmpty() || port < 1 || port > 65535) {
+            call.reject("Invalid address or port", "INVALID_ARGUMENT");
+            return;
+        }
+        submit(workers, call, () -> {
+            StringBuilder fingerprint = new StringBuilder(64);
+            try (Socket tcp = new Socket()) {
+                SSLContext context = SSLContext.getInstance("TLS");
+                context.init(null, new TrustManager[] { new X509TrustManager() {
+                    public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                    public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                        throw new CertificateException("Client certificates are not supported");
+                    }
+                    public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                        if (chain == null || chain.length == 0) throw new CertificateException("Missing server certificate");
+                        try {
+                            byte[] digest = MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded());
+                            fingerprint.append(hex(digest));
+                        } catch (GeneralSecurityException cause) {
+                            throw new CertificateException(cause);
+                        }
+                        // The probe never establishes a trusted TLS data session.
+                        throw new CertificateException("Certificate probe complete");
+                    }
+                } }, null);
+                tcp.connect(new InetSocketAddress(host, port), 5000);
+                try (SSLSocket tls = (SSLSocket) context.getSocketFactory().createSocket(tcp, host, port, true)) {
+                    tls.setSoTimeout(5000);
+                    tls.startHandshake();
+                } catch (SSLException cause) {
+                    if (fingerprint.length() != 64) throw cause;
+                    call.resolve(new JSObject().put("certificateSha256", fingerprint.toString()));
+                    return;
+                }
+                call.reject("No server certificate captured", "CONNECT_FAILED");
+            } catch (IOException | GeneralSecurityException cause) {
+                call.reject(cause.getMessage(), connectErrorCode(cause), cause);
+            }
+        });
     }
 
     @PluginMethod
@@ -176,7 +293,21 @@ public class TcpSocketPlugin extends Plugin {
         Integer port = number(call, "port", 9100, 1, 65535);
         Integer seconds = timeout(call);
         if (port == null || seconds == null) return;
-        PendingConnect pending = new PendingConnect(call);
+        String pin = null;
+        JSObject tls = call.getObject("tls");
+        if (call.getData().has("tls") && tls == null) {
+            call.reject("Invalid TLS options", "INVALID_ARGUMENT");
+            return;
+        }
+        if (tls != null && tls.has("certificateSha256")) {
+            Object value = tls.opt("certificateSha256");
+            if (!(value instanceof String) || !((String) value).matches("(?i)([0-9a-f]{64}|([0-9a-f]{2}:){31}[0-9a-f]{2})")) {
+                call.reject("Invalid certificate fingerprint", "INVALID_ARGUMENT");
+                return;
+            }
+            pin = ((String) value).replace(":", "").toLowerCase(Locale.ROOT);
+        }
+        PendingConnect pending = new PendingConnect(call, tls != null, pin);
         synchronized (this) {
             if (destroyed) {
                 pending.fail("Plugin destroyed", "CLOSED");
@@ -190,18 +321,27 @@ public class TcpSocketPlugin extends Plugin {
                 try {
                     // DNS and connect happen off the Capacitor thread. The timer above
                     // includes DNS and settles the call even if OS DNS is slow.
-                    pending.socket.connect(new InetSocketAddress(host, port), seconds * 1000);
+                    pending.connect(host, port, seconds * 1000);
                     pending.succeed();
-                } catch (IOException | IllegalArgumentException error) {
+                } catch (IOException | GeneralSecurityException | IllegalArgumentException error) {
                     pending.fail(
                         error.getMessage(),
-                        destroyed ? "CLOSED" : error instanceof SocketTimeoutException ? "TIMEOUT" : "CONNECT_FAILED"
+                        destroyed ? "CLOSED" : connectErrorCode(error)
                     );
                 }
             });
         } catch (RejectedExecutionException error) {
             pending.fail("Plugin destroyed", "CLOSED");
         }
+    }
+
+    private static String connectErrorCode(Throwable error) {
+        for (Throwable detail = error; detail != null; detail = detail.getCause()) {
+            if (detail instanceof ErrnoException && ((ErrnoException) detail).errno == OsConstants.ECONNREFUSED) {
+                return "CONNECTION_REFUSED";
+            }
+        }
+        return error instanceof SocketTimeoutException ? "TIMEOUT" : "CONNECT_FAILED";
     }
 
     @PluginMethod

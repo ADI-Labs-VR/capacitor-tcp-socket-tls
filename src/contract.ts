@@ -33,12 +33,30 @@ const timeout = (value: unknown) => integer(value, 'timeout', 0, 2147483, 10);
 /** Validate before crossing either native bridge. Never log payloads. */
 export function withContract(native: TcpSocketPlugin): TcpSocketPlugin {
   return {
+    async probeCertificate(input) {
+      const o = options(input);
+      return native.probeCertificate({ ipAddress: host(o.ipAddress), port: integer(o.port, 'port', 1, 65535) });
+    },
     async connect(input) {
       const o = options(input);
+      let tls: { certificateSha256?: string } | undefined;
+      if (o.tls !== undefined) {
+        const settings = options(o.tls);
+        const pin = settings.certificateSha256;
+        if (pin !== undefined) {
+          if (typeof pin !== 'string' || !/^(?:[\da-f]{64}|(?:[\da-f]{2}:){31}[\da-f]{2})$/i.test(pin)) {
+            invalid('certificateSha256 must be a SHA-256 certificate fingerprint in hex');
+          }
+          tls = { certificateSha256: (pin as string).replace(/:/g, '').toLowerCase() };
+        } else {
+          tls = {};
+        }
+      }
       return native.connect({
         ipAddress: host(o.ipAddress),
         port: integer(o.port, 'port', 1, 65535, 9100),
         timeout: timeout(o.timeout),
+        ...(tls === undefined ? {} : { tls }),
       });
     },
     async listen(input = {}) {

@@ -18,7 +18,7 @@ const { withContract } = source('contract');
 function fixture() {
   const calls = [];
   const native = Object.fromEntries(
-    ['connect', 'listen', 'accept', 'closeServer', 'disconnect', 'read', 'send'].map((method) => [
+    ['connect', 'probeCertificate', 'listen', 'accept', 'closeServer', 'disconnect', 'read', 'send'].map((method) => [
       method,
       async (options) => {
         calls.push({ method, options });
@@ -66,6 +66,18 @@ test('invalid runtime input rejects before calling native code', async () => {
   assert.equal(calls.length, 0);
 });
 
+test('TLS options preserve platform trust or forward an explicit normalized pin', async () => {
+  const { plugin, calls } = fixture();
+  const ipAddress = '192.168.10.1';
+  await plugin.connect({ ipAddress, tls: {} });
+  await plugin.connect({ ipAddress, tls: { certificateSha256: Array(32).fill('AB').join(':') } });
+  assert.deepEqual(calls.map(({ options }) => options.tls), [{}, { certificateSha256: 'ab'.repeat(32) }]);
+  for (const tls of [false, null, [], { certificateSha256: null }, { certificateSha256: 'abc' }]) {
+    await assert.rejects(() => plugin.connect({ ipAddress, tls }), { code: 'INVALID_ARGUMENT' });
+  }
+  assert.equal(calls.length, 2);
+});
+
 test('valid empty sends, timeout zero, IPv6 and canonical Base64 remain accepted', async () => {
   const { plugin, calls } = fixture();
   await plugin.connect({ ipAddress: '::1', timeout: 0 });
@@ -88,6 +100,17 @@ test('native errors retain their stable code and identity', async () => {
   );
 });
 
+test('certificate probes validate the destination before invoking native code', async () => {
+  const { plugin, calls } = fixture();
+  await assert.rejects(() => plugin.probeCertificate({ ipAddress: '192.168.10.1', port: 0 }), {
+    code: 'INVALID_ARGUMENT',
+  });
+  await plugin.probeCertificate({ ipAddress: '192.168.10.1', port: 8443 });
+  assert.deepEqual(calls, [
+    { method: 'probeCertificate', options: { ipAddress: '192.168.10.1', port: 8443 } },
+  ]);
+});
+
 test('all browser methods reject UNIMPLEMENTED without logging caller data', async () => {
   const { TcpSocketWeb } = source('web');
   const web = new TcpSocketWeb();
@@ -95,7 +118,7 @@ test('all browser methods reject UNIMPLEMENTED without logging caller data', asy
   const original = console.log;
   console.log = (...args) => logs.push(args);
   try {
-    for (const method of ['connect', 'send', 'read', 'disconnect', 'listen', 'accept', 'closeServer']) {
+    for (const method of ['connect', 'probeCertificate', 'send', 'read', 'disconnect', 'listen', 'accept', 'closeServer']) {
       await assert.rejects(() => web[method]({ data: 'private-test-payload' }), { code: 'UNIMPLEMENTED' });
     }
     assert.equal(logs.length, 0);

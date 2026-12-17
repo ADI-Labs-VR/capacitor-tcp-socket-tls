@@ -65,6 +65,36 @@ try {
 }
 ```
 
+## TLS client usage
+
+Omit `tls` for plain TCP. Set `tls: {}` for TLS with platform trust and hostname or IP verification.
+
+```ts
+const { client } = await TcpSocket.connect({
+  ipAddress: '192.168.10.1',
+  port: 8443,
+  tls: { certificateSha256: expectedFingerprint },
+});
+```
+
+`certificateSha256` is the SHA-256 fingerprint of the complete leaf certificate
+in DER format. It accepts 64 hexadecimal digits, optionally separated by colons.
+Pin mode authenticates the peer by the expected certificate fingerprint in
+place of platform CA trust and hostname matching. The certificate must be valid.
+This supports provisioned self-signed certificates without a hostname or IP
+SAN. Obtain the expected fingerprint through a trusted channel and associate it
+with the intended device before connecting. Update the pin when the certificate
+changes. TLS failures reject the connection without falling back to plain TCP.
+
+The connection timeout covers TLS setup. The resulting client uses the same
+read, send and disconnect methods as a plain TCP client.
+
+`probeCertificate({ ipAddress, port })` returns the presented leaf fingerprint
+without opening a usable TLS session or exchanging application data. This is
+for an explicit enrollment flow. The observed fingerprint alone does not
+authenticate the device. Use the resulting pin with `connect()` only after
+associating it with the intended device.
+
 ## Server usage
 
 ```typescript
@@ -125,6 +155,7 @@ unsupported boundary; they are not substitutes for native tests.
 * [`listen(...)`](#listen)
 * [`accept(...)`](#accept)
 * [`closeServer(...)`](#closeserver)
+* [`probeCertificate(...)`](#probecertificate)
 * [`connect(...)`](#connect)
 * [`send(...)`](#send)
 * [`read(...)`](#read)
@@ -186,6 +217,23 @@ Close a listener; accepted clients remain open. Idempotent for issued IDs.
 | **`options`** | <code><a href="#closeserveroptions">CloseServerOptions</a></code> |
 
 **Returns:** <code>Promise&lt;<a href="#closeserveroptions">CloseServerOptions</a>&gt;</code>
+
+--------------------
+
+
+### probeCertificate(...)
+
+```typescript
+probeCertificate(options: { ipAddress: string; port: number; }) => Promise<{ certificateSha256: string; }>
+```
+
+Inspect the presented TLS leaf fingerprint, then abort before exchanging application data.
+
+| Param         | Type                                              |
+| ------------- | ------------------------------------------------- |
+| **`options`** | <code>{ ipAddress: string; port: number; }</code> |
+
+**Returns:** <code>Promise&lt;{ certificateSha256: string; }&gt;</code>
 
 --------------------
 
@@ -299,11 +347,12 @@ Close the client and interrupt pending I/O. Idempotent for issued IDs.
 
 #### ConnectOptions
 
-| Prop            | Type                | Description                                                                             |
-| --------------- | ------------------- | --------------------------------------------------------------------------------------- |
-| **`ipAddress`** | <code>string</code> | Server IP address or hostname.                                                          |
-| **`port`**      | <code>number</code> | Server port. @default 9100                                                              |
-| **`timeout`**   | <code>number</code> | Whole seconds, including connection establishment; zero waits indefinitely. @default 10 |
+| Prop            | Type                                         | Description                                                                                                             |
+| --------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| **`ipAddress`** | <code>string</code>                          | Server IP address or hostname.                                                                                          |
+| **`port`**      | <code>number</code>                          | Server port. @default 9100                                                                                              |
+| **`timeout`**   | <code>number</code>                          | Whole seconds, including connection establishment; zero waits indefinitely. @default 10                                 |
+| **`tls`**       | <code>{ certificateSha256?: string; }</code> | Enable TLS. In pin mode certificateSha256 is the SHA-256 of the leaf DER certificate (hex, optionally colon-separated). |
 
 
 #### SendOptions

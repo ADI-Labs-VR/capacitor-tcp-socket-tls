@@ -6,6 +6,8 @@ export interface TcpSocketPlugin {
   accept(options: AcceptOptions): Promise<ConnectResult>;
   /** Close a listener; accepted clients remain open. Idempotent for issued IDs. */
   closeServer(options: CloseServerOptions): Promise<CloseServerOptions>;
+  /** Inspect the presented TLS leaf fingerprint, then abort before exchanging application data. */
+  probeCertificate(options: { ipAddress: string; port: number }): Promise<{ certificateSha256: string }>;
   /** Connect without blocking other plugin operations. */
   connect(options: ConnectOptions): Promise<ConnectResult>;
   /** Send all bytes, in invocation order. Empty data is a successful no-op. */
@@ -30,6 +32,7 @@ export type TcpSocketErrorCode =
   | 'CLOSED'
   | 'BUSY'
   | 'CONNECT_FAILED'
+  | 'CONNECTION_REFUSED'
   | 'LISTEN_FAILED'
   | 'IO_ERROR'
   | 'UNIMPLEMENTED';
@@ -45,6 +48,8 @@ export interface ConnectOptions {
   port?: number;
   /** Whole seconds, including connection establishment; zero waits indefinitely. @default 10 */
   timeout?: number;
+  /** Enable TLS. In pin mode certificateSha256 is the SHA-256 of the leaf DER certificate (hex, optionally colon-separated). */
+  tls?: { certificateSha256?: string };
 }
 export interface ConnectResult {
   client: number;
